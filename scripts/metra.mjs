@@ -374,13 +374,17 @@ function parseCsvLine(line) {
   return fields;
 }
 
+// In-memory CSV cache — each GTFS file parsed at most once per invocation
+const _csvCache = new Map();
+
 function loadCsv(filename) {
+  if (_csvCache.has(filename)) return _csvCache.get(filename);
   const filePath = path.join(GTFS_DIR, filename);
-  if (!fs.existsSync(filePath)) return [];
+  if (!fs.existsSync(filePath)) { _csvCache.set(filename, []); return []; }
   let content = fs.readFileSync(filePath, 'utf-8');
   if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
   const lines = content.split(/\r?\n/).filter(l => l.trim());
-  if (lines.length === 0) return [];
+  if (lines.length === 0) { _csvCache.set(filename, []); return []; }
   // Metra GTFS CSVs have spaces after commas — trim all headers and values
   const headers = parseCsvLine(lines[0]).map(h => h.trim());
   const rows = [];
@@ -391,6 +395,40 @@ function loadCsv(filename) {
       obj[headers[j]] = (vals[j] || '').trim();
     }
     rows.push(obj);
+  }
+  _csvCache.set(filename, rows);
+  return rows;
+}
+
+/**
+ * Optimized stop_times loader — filters during CSV parsing instead of loading all rows.
+ * For large GTFS files this avoids creating thousands of unused row objects.
+ */
+function loadStopTimesFiltered(filterKey, filterValue) {
+  const filename = 'stop_times.txt';
+  const filePath = path.join(GTFS_DIR, filename);
+  if (!fs.existsSync(filePath)) return [];
+  // If already fully cached, just filter the cache
+  if (_csvCache.has(filename)) {
+    return _csvCache.get(filename).filter(r => r[filterKey] === filterValue);
+  }
+  let content = fs.readFileSync(filePath, 'utf-8');
+  if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
+  const lines = content.split(/\r?\n/).filter(l => l.trim());
+  if (lines.length === 0) return [];
+  const headers = parseCsvLine(lines[0]).map(h => h.trim());
+  const keyIdx = headers.indexOf(filterKey);
+  if (keyIdx === -1) return [];
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const vals = parseCsvLine(lines[i]);
+    if ((vals[keyIdx] || '').trim() === filterValue) {
+      const obj = {};
+      for (let j = 0; j < headers.length; j++) {
+        obj[headers[j]] = (vals[j] || '').trim();
+      }
+      rows.push(obj);
+    }
   }
   return rows;
 }
@@ -447,13 +485,11 @@ function getActiveServiceIds(dateStr) {
 }
 
 function loadStopTimesForStop(stopId) {
-  const rows = loadCsv('stop_times.txt');
-  return rows.filter(r => r.stop_id === stopId);
+  return loadStopTimesFiltered('stop_id', stopId);
 }
 
 function loadStopTimesForTrip(tripId) {
-  const rows = loadCsv('stop_times.txt');
-  return rows.filter(r => r.trip_id === tripId)
+  return loadStopTimesFiltered('trip_id', tripId)
     .sort((a, b) => parseInt(a.stop_sequence || '0') - parseInt(b.stop_sequence || '0'));
 }
 
@@ -663,6 +699,7 @@ async function cmdRefreshGtfs() {
   _stopsCache = null;
   _routesCache = null;
   _tripsCache = null;
+  _csvCache.clear();
 
   const files = fs.readdirSync(GTFS_DIR).filter(f => f.endsWith('.txt')).sort();
   console.log(`Extracted ${files.length} files:`);
@@ -714,7 +751,7 @@ async function cmdArrivals(opts) {
   const stationLabel = station.name;
   const lineInfo = lineFilter && METRA_LINES[lineFilter] ? METRA_LINES[lineFilter] : null;
 
-  console.log(`\n=== Arrivals at: ${stationLabel} ===`);
+  console.log(`\n🚆 === Arrivals at: ${stationLabel} ===`);
   if (lineInfo) console.log(`    Line: ${lineInfo.name}`);
   console.log();
 
@@ -775,22 +812,60 @@ async function cmdArrivals(opts) {
     }
   }
 
-  if (!arrivals.length) {
-    console.log('No real-time arrivals found.');
-    console.log('Falling back to scheduled times...\n');
-    showScheduledArrivals(stopIds, lineFilter);
+  // Apply headsign filter if provided
+  const headsignFilter = opts.headsign ? opts.headsign.toLowerCase() : null;
+  let filteredArrivals = arrivals;
+  if (headsignFilter && arrivals.length > 0) {
+    filteredArrivals = arrivals.filter(a =>
+      a.headsign.toLowerCase().includes(headsignFilter)
+    );
+    if (filteredArrivals.length === 0) {
+      const availableHeadsigns = [...new Set(arrivals.map(a => a.headsign).filter(Boolean))];
+      if (opts.json) {
+        console.log(JSON.stringify({
+          station: stationLabel,
+          error: `No arrivals matching headsign '${opts.headsign}'`,
+          availableHeadsigns,
+          totalArrivals: arrivals.length,
+        }, null, 2));
+      } else {
+        console.log(`No arrivals matching headsign '${opts.headsign}'.`);
+        console.log(`Available headsigns: ${availableHeadsigns.length ? availableHeadsigns.join(', ') : '(none)'}`);
+      }
+      return;
+    }
+  }
+
+  if (!filteredArrivals.length) {
+    if (opts.json) {
+      console.log(JSON.stringify({ station: stationLabel, arrivals: [], source: 'scheduled' }, null, 2));
+    } else {
+      console.log('No real-time arrivals found.');
+      console.log('Falling back to scheduled times...\n');
+    }
+    if (!opts.json) showScheduledArrivals(stopIds, lineFilter);
     return;
   }
 
-  arrivals.sort((a, b) => a.minsAway - b.minsAway);
+  filteredArrivals.sort((a, b) => a.minsAway - b.minsAway);
 
-  for (const a of arrivals.slice(0, 20)) {
+  if (opts.json) {
+    console.log(JSON.stringify({
+      station: stationLabel,
+      line: lineFilter || null,
+      arrivals: filteredArrivals.slice(0, 20),
+      source: 'realtime',
+    }, null, 2));
+    return;
+  }
+
+  for (const a of filteredArrivals.slice(0, 20)) {
     const eta = a.minsAway <= 0 ? 'Due' : a.minsAway === 1 ? '1 min' : `${a.minsAway} min`;
     const delayStr = a.delayMins > 0 ? ` (+${a.delayMins}m late)` : '';
     const dirStr = a.direction ? ` ${a.direction}` : '';
     const hsStr = a.headsign ? ` -> ${a.headsign}` : '';
 
-    console.log(`  🚂 ${a.lineName} Train ${a.trainNum}${dirStr}${hsStr}`);
+    console.log(`  🚆 ${a.lineName} Train ${a.trainNum}${dirStr}${hsStr}`);
     console.log(`     ${a.arrival} (${eta})${delayStr}`);
     console.log();
   }
@@ -861,7 +936,7 @@ function showScheduledArrivals(stopIds, lineFilter) {
   for (const u of upcoming.slice(0, 15)) {
     const dirStr = u.direction ? ` ${u.direction}` : '';
     const hsStr = u.headsign ? ` -> ${u.headsign}` : '';
-    console.log(`  🚂 ${u.lineName} Train ${u.trainNum}${dirStr}${hsStr}`);
+    console.log(`  🚆 ${u.lineName} Train ${u.trainNum}${dirStr}${hsStr}`);
     console.log(`     ${fmtGtfsTime(u.time)} (scheduled)`);
     console.log();
   }
@@ -939,18 +1014,27 @@ async function cmdVehicles(opts) {
   }
 
   if (!vehicles.length) {
-    console.log(`No active trains found on ${lineMeta.name}.`);
-    console.log('Trains may be underground or at terminals (GPS loss), or service may not be running.');
+    if (opts.json) {
+      console.log(JSON.stringify({ line: lineFilter, lineName: lineMeta.name, vehicles: [] }, null, 2));
+    } else {
+      console.log(`No active trains found on ${lineMeta.name}.`);
+      console.log('Trains may be underground or at terminals (GPS loss), or service may not be running.');
+    }
     return;
   }
 
-  console.log(`\n=== ${lineMeta.name} Positions (${vehicles.length} active) ===\n`);
+  if (opts.json) {
+    console.log(JSON.stringify({ line: lineFilter, lineName: lineMeta.name, vehicles }, null, 2));
+    return;
+  }
+
+  console.log(`\n🚆 === ${lineMeta.name} Positions (${vehicles.length} active) ===\n`);
 
   for (const v of vehicles) {
     const dirStr = v.direction ? ` — ${v.direction}` : '';
     const hsStr = v.headsign ? ` -> ${v.headsign}` : '';
 
-    console.log(`  🚂 Train ${v.trainNum}${dirStr}${hsStr}`);
+    console.log(`  🚆 Train ${v.trainNum}${dirStr}${hsStr}`);
     console.log(`     ${v.status} ${v.stopName}`);
     if (v.lat && v.lon) {
       let posStr = `     Position: (${Number(v.lat).toFixed(5)}, ${Number(v.lon).toFixed(5)})`;
@@ -994,12 +1078,16 @@ async function cmdAlerts(opts) {
 
   if (!entities.length) {
     const filterMsg = lineFilter ? ` for ${METRA_LINES[lineFilter]?.name || lineFilter}` : '';
-    console.log(`No active alerts${filterMsg}.`);
+    if (opts.json) {
+      console.log(JSON.stringify({ alerts: [], line: lineFilter || null }, null, 2));
+    } else {
+      console.log(`No active alerts${filterMsg}.`);
+    }
     return;
   }
 
-  console.log(`\n=== Metra Service Alerts (${entities.length} active) ===\n`);
-
+  // Collect alert data
+  const alertData = [];
   for (const entity of entities) {
     const alert = entity.alert;
     if (!alert) continue;
@@ -1031,15 +1119,27 @@ async function cmdAlerts(opts) {
       }
     }
 
-    const effect = alert.effect || 0;
+    alertData.push({ header, description: desc, affectedLines: affected, periods, effect: alert.effect || 0 });
+  }
+
+  if (opts.json) {
+    console.log(JSON.stringify({ alerts: alertData, line: lineFilter || null }, null, 2));
+    return;
+  }
+
+  console.log(`\n⚠️ === Metra Service Alerts (${entities.length} active) ===\n`);
+
+  for (const a of alertData) {
+    const effect = a.effect;
     let icon = '';
     if (effect === 1) icon = '  '; // NO_SERVICE
     else if (effect === 2 || effect === 3) icon = '  '; // REDUCED/DELAYS
     else icon = '  ';
 
-    console.log(`${icon} ${header || '(No headline)'}`);
-    if (affected.length) console.log(`   Lines: ${affected.join(', ')}`);
-    if (periods.length) console.log(`   Period: ${periods[0]}${periods.length > 1 ? ` (+${periods.length - 1} more)` : ''}`);
+    console.log(`${icon} ${a.header || '(No headline)'}`);
+    if (a.affectedLines.length) console.log(`   Lines: ${a.affectedLines.join(', ')}`);
+    if (a.periods.length) console.log(`   Period: ${a.periods[0]}${a.periods.length > 1 ? ` (+${a.periods.length - 1} more)` : ''}`);
+    let desc = a.description;
     if (desc) {
       if (desc.length > 400) desc = desc.slice(0, 400) + '...';
       console.log(`   ${desc}`);
@@ -1050,8 +1150,13 @@ async function cmdAlerts(opts) {
 
 // ---- Routes ----
 
-function cmdRoutes() {
-  console.log('\n=== Metra Commuter Rail Lines (11 lines) ===\n');
+function cmdRoutes(opts) {
+  if (opts?.json) {
+    const lines = Object.entries(METRA_LINES).map(([code, line]) => ({ code, ...line }));
+    console.log(JSON.stringify({ lines }, null, 2));
+    return;
+  }
+  console.log('\n🚆 === Metra Commuter Rail Lines (11 lines) ===\n');
   for (const [code, line] of Object.entries(METRA_LINES)) {
     console.log(`  ${code.padEnd(6)} | ${line.name.padEnd(28)} | ${line.color}`);
     console.log(`  ${''.padEnd(6)} | ${line.terminal.padEnd(28)} | -> ${line.outer}`);
@@ -1068,7 +1173,11 @@ function cmdStops(opts) {
       console.log(`No stations found matching '${query}'.`);
       return;
     }
-    console.log(`\n=== Stations matching '${query}' (${results.length} found) ===\n`);
+    if (opts.json) {
+      console.log(JSON.stringify({ query, stops: results.slice(0, 25).map(s => ({ name: s.name, lines: s.lines, zone_id: s.zone_id || null, stop_id: s.stop_id || null })) }, null, 2));
+      return;
+    }
+    console.log(`\n🚆 === Stations matching '${query}' (${results.length} found) ===\n`);
     for (const s of results.slice(0, 25)) {
       const lineStr = s.lines?.length ? ` (${s.lines.join(', ')})` : '';
       const zoneStr = s.zone_id ? ` [Zone ${s.zone_id}]` : '';
@@ -1090,7 +1199,7 @@ function cmdStops(opts) {
     const stops = loadStops();
     const lineMeta = METRA_LINES[lineCode];
 
-    console.log(`\n=== Stops on ${lineMeta.name} (${lineCode}) ===`);
+    console.log(`\n🚆 === Stops on ${lineMeta.name} (${lineCode}) ===`);
     console.log(`    ${lineMeta.terminal} -> ${lineMeta.outer}\n`);
 
     // Find a trip for this route to get stop sequence
@@ -1147,8 +1256,16 @@ function cmdStops(opts) {
     }
     nearby.sort((a, b) => a[0] - b[0]);
 
-    if (!nearby.length) { console.log(`No Metra stations found within ${radius} miles of (${lat}, ${lon}).`); return; }
-    console.log(`\n=== Nearby Metra Stations (${nearby.length} within ${radius} mi) ===\n`);
+    if (!nearby.length) {
+      if (opts.json) console.log(JSON.stringify({ lat, lon, radius, stops: [] }, null, 2));
+      else console.log(`No Metra stations found within ${radius} miles of (${lat}, ${lon}).`);
+      return;
+    }
+    if (opts.json) {
+      console.log(JSON.stringify({ lat, lon, radius, stops: nearby.slice(0, 20).map(([dist, s]) => ({ name: s.stop_name, stop_id: s.stop_id, distance_mi: parseFloat(dist.toFixed(2)), zone_id: s.zone_id || null })) }, null, 2));
+      return;
+    }
+    console.log(`\n🚆 === Nearby Metra Stations (${nearby.length} within ${radius} mi) ===\n`);
     for (const [dist, s] of nearby.slice(0, 20)) {
       const zone = s.zone_id ? ` [Zone ${s.zone_id}]` : '';
       console.log(`  📍 ${s.stop_name} — ${dist.toFixed(2)} mi${zone}`);
@@ -1177,7 +1294,7 @@ function cmdRouteInfo(opts) {
     return;
   }
 
-  console.log(`\n=== ${lineMeta.name} (${lineCode}) ===`);
+  console.log(`\n🚆 === ${lineMeta.name} (${lineCode}) ===`);
   console.log(`    Color: ${lineMeta.color}`);
   console.log(`    Downtown Terminal: ${lineMeta.terminal}`);
   console.log(`    Outer Terminal: ${lineMeta.outer}`);
@@ -1306,7 +1423,16 @@ function cmdFares(opts) {
       return;
     }
 
-    console.log(`\n=== Fare: ${fromName} -> ${toName} ===`);
+    if (opts.json) {
+      console.log(JSON.stringify({
+        from: { station: fromName, zone: fromFareZone, zoneId: fromZoneId },
+        to: { station: toName, zone: toFareZone, zoneId: toZoneId },
+        fareCategory: fareKey,
+        fares: { ...fares, onboardSurcharge: 5.00, weekendDayPass: 7.00 },
+      }, null, 2));
+      return;
+    }
+    console.log(`\n💰 === Fare: ${fromName} -> ${toName} ===`);
     console.log(`    Zone ${fromFareZone} (${fromZoneId}) -> Zone ${toFareZone} (${toZoneId})`);
     console.log(`    Fare Category: Zones ${fareKey}\n`);
     console.log(`    One-Way:        $${fares.oneWay.toFixed(2)}`);
@@ -1317,12 +1443,16 @@ function cmdFares(opts) {
     console.log('    Onboard Surcharge (cash): $5.00 additional');
     console.log('    Weekend Day Pass: $7.00 (systemwide)');
   } else {
+    if (opts.json) {
+      console.log(JSON.stringify({ fareTable: FARE_TABLE, weekendDayPass: 7.00, onboardSurcharge: 5.00 }, null, 2));
+      return;
+    }
     showFareTable();
   }
 }
 
 function showFareTable() {
-  console.log(`\n=== Metra Fares (4-Zone System, effective Feb 2024) ===\n`);
+  console.log(`\n💰 === Metra Fares (4-Zone System, effective Feb 2024) ===\n`);
   console.log('  Ticket Type        | Zones 1-2 | Zones 1-3 | Zones 1-4 | Zones 2-4');
   console.log('  -------------------|-----------|-----------|-----------|----------');
   console.log('  One-Way            |   $3.75   |   $5.50   |   $6.75   |   $3.75');
@@ -1431,13 +1561,46 @@ function cmdSchedule(opts) {
     }
   }
 
+  // Apply headsign filter if provided
+  const headsignFilter = opts.headsign ? opts.headsign.toLowerCase() : null;
+  if (headsignFilter) {
+    const filterFn = e => e.headsign.toLowerCase().includes(headsignFilter);
+    const allEntries = [...inbound, ...outbound];
+    const filteredIn = inbound.filter(filterFn);
+    const filteredOut = outbound.filter(filterFn);
+    if (filteredIn.length === 0 && filteredOut.length === 0 && allEntries.length > 0) {
+      const availableHeadsigns = [...new Set(allEntries.map(e => e.headsign).filter(Boolean))];
+      if (opts.json) {
+        console.log(JSON.stringify({ station: station.name, error: `No departures matching headsign '${opts.headsign}'`, availableHeadsigns }, null, 2));
+      } else {
+        console.log(`No departures matching headsign '${opts.headsign}'.`);
+        console.log(`Available headsigns: ${availableHeadsigns.length ? availableHeadsigns.join(', ') : '(none)'}`);
+      }
+      return;
+    }
+    inbound.length = 0; inbound.push(...filteredIn);
+    outbound.length = 0; outbound.push(...filteredOut);
+  }
+
   inbound.sort((a, b) => a.time.localeCompare(b.time));
   outbound.sort((a, b) => a.time.localeCompare(b.time));
 
   const lineName = lineFilter && METRA_LINES[lineFilter] ? METRA_LINES[lineFilter].name : null;
   const dayLabel = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][now.getUTCDay()];
 
-  console.log(`\n=== Schedule for: ${station.name} ===`);
+  if (opts.json) {
+    console.log(JSON.stringify({
+      station: station.name,
+      date: `${yyyy}-${mo}-${dd}`,
+      day: dayLabel,
+      line: lineFilter || null,
+      inbound: inbound.slice(0, 20).map(e => ({ ...e, timeFormatted: fmtGtfsTime(e.time) })),
+      outbound: outbound.slice(0, 20).map(e => ({ ...e, timeFormatted: fmtGtfsTime(e.time) })),
+    }, null, 2));
+    return;
+  }
+
+  console.log(`\n🚆 === Schedule for: ${station.name} ===`);
   console.log(`    ${dayLabel}, ${mo}/${dd}/${yyyy}`);
   if (lineName) console.log(`    Line: ${lineName}`);
   console.log();
@@ -1446,7 +1609,7 @@ function cmdSchedule(opts) {
     console.log(`Inbound (toward downtown Chicago) — ${inbound.length} remaining today:`);
     for (const e of inbound.slice(0, 20)) {
       const hsStr = e.headsign ? ` -> ${e.headsign}` : '';
-      console.log(`  🚂 ${fmtGtfsTime(e.time)}  ${e.lineName} Train ${e.trainNum}${hsStr}`);
+      console.log(`  🚆 ${fmtGtfsTime(e.time)}  ${e.lineName} Train ${e.trainNum}${hsStr}`);
     }
     console.log();
   }
@@ -1455,7 +1618,7 @@ function cmdSchedule(opts) {
     console.log(`Outbound (away from downtown) — ${outbound.length} remaining today:`);
     for (const e of outbound.slice(0, 20)) {
       const hsStr = e.headsign ? ` -> ${e.headsign}` : '';
-      console.log(`  🚂 ${fmtGtfsTime(e.time)}  ${e.lineName} Train ${e.trainNum}${hsStr}`);
+      console.log(`  🚆 ${fmtGtfsTime(e.time)}  ${e.lineName} Train ${e.trainNum}${hsStr}`);
     }
     console.log();
   }
@@ -1475,18 +1638,21 @@ function main() {
   const command = args[0];
 
   if (!command || command === '--help' || command === '-h') {
-    console.log(`Chicago Metra Commuter Rail — OpenClaw Skill
+    console.log(`🚆 Chicago Metra Commuter Rail — OpenClaw Skill
 
 Commands:
-  arrivals      Train arrivals (--station NAME) [--line CODE]
+  arrivals      Train arrivals (--station NAME) [--line CODE] [--headsign TEXT]
   vehicles      Live train positions (--line CODE)
   alerts        Service alerts [--line CODE]
   routes        List all 11 Metra lines
   stops         Search stops (--search NAME | --line CODE | --near LAT,LON [--radius MI])
   route-info    Line details and stops (--line CODE)
   fares         Fare table, or calculate (--from STATION --to STATION)
-  schedule      Today's schedule (--station NAME) [--line CODE]
+  schedule      Today's schedule (--station NAME) [--line CODE] [--headsign TEXT]
   refresh-gtfs  Download/refresh GTFS static data
+
+Global Options:
+  --json        Output structured JSON instead of formatted text
 
 Metra Lines: BNSF, ME, HC, MD-N, MD-W, NCS, RI, SWS, UP-N, UP-NW, UP-W
 
@@ -1505,6 +1671,8 @@ Get a key at: https://metra.com/developers`);
     radius: { type: 'string' },
     from: { type: 'string' },
     to: { type: 'string' },
+    headsign: { type: 'string' },
+    json: { type: 'boolean' },
   };
 
   let opts = {};
@@ -1521,7 +1689,7 @@ Get a key at: https://metra.com/developers`);
     arrivals: () => cmdArrivals(opts),
     vehicles: () => cmdVehicles(opts),
     alerts: () => cmdAlerts(opts),
-    routes: () => cmdRoutes(),
+    routes: () => cmdRoutes(opts),
     stops: () => cmdStops(opts),
     'route-info': () => cmdRouteInfo(opts),
     fares: () => cmdFares(opts),
